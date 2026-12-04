@@ -48,8 +48,25 @@ def init_db(db_path: str | Path) -> None:
     con = connect(db_path, autocommit=True)
     try:
         con.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        _migrate(con)
     finally:
         con.close()
+
+
+# 旧版本中心库的增量列（CREATE TABLE IF NOT EXISTS 不会给已存在的表补列）。
+_MERGE_BATCH_COLUMNS: dict[str, str] = {
+    "revoked_at": "TEXT",
+    "revoke_job_id": "INTEGER",
+    "revoke_summary": "TEXT NOT NULL DEFAULT ''",
+}
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """对既有库做幂等的增量迁移；新库的 schema.sql 已含全部列。"""
+    batch_cols = {str(r["name"]) for r in con.execute("PRAGMA table_info(merge_batches)")}
+    for name, decl in _MERGE_BATCH_COLUMNS.items():
+        if name not in batch_cols:
+            con.execute(f"ALTER TABLE merge_batches ADD COLUMN {name} {decl}")
 
 
 def query_one(db_path: str | Path, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:

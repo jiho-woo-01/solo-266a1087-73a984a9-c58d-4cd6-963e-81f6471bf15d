@@ -236,6 +236,87 @@ def write_demo_orphan_bad(path: str | Path) -> Path:
     return write_branch(path, store_code=store_code, store_name=store_name, orders=orders, items=items)
 
 
+def write_demo_st04_wrong(path: str | Path) -> Path:
+    """ST04 西关便民店【误交版】分库：先上传、后被运维撤销的批次。
+
+    4 张单中 RV-001/RV-002 与随后上传的正确版重叠（内容是错误的），
+    RV-003/RV-004 只存在于误交库（撤销时无接替来源，应整单删除）。
+    """
+    store_code, store_name = "ST04", "西关便民店"
+    orders = [
+        {
+            "order_no": "ST04-RV-001", "customer_name": "误录客户·马小梅", "contact": "13900040001",
+            "total_amount": 99.0, "status": "已完成", "order_time": "2026-10-08 09:10:00",
+            "remark": "误交分库：商品与数量录错",
+        },
+        {
+            "order_no": "ST04-RV-002", "customer_name": "误录客户·钱多", "contact": "13900040002",
+            "total_amount": 50.0, "status": "已完成", "order_time": "2026-10-08 10:05:00",
+            "remark": "误交分库：库存错位导出",
+        },
+        {
+            "order_no": "ST04-RV-003", "customer_name": "误交独有·孙三", "contact": "13900040003",
+            "total_amount": 20.0, "status": "已完成", "order_time": "2026-10-08 11:20:00",
+            "remark": "只在误交库出现的幽灵单",
+        },
+        {
+            "order_no": "ST04-RV-004", "customer_name": "误交独有·李四", "contact": "13900040004",
+            "total_amount": 20.0, "status": "已完成", "order_time": "2026-10-08 12:40:00",
+            "remark": "只在误交库出现的幽灵单",
+        },
+    ]
+    items = [
+        {"order_no": "ST04-RV-001", "line_no": 1, "sku": "WRONG-1001",
+         "product_name": "错误商品·临期牛奶（误录 qty=99）", "quantity": 99, "unit_price": 1.0, "amount": 99.0},
+        {"order_no": "ST04-RV-002", "line_no": 1, "sku": "WRONG-1002",
+         "product_name": "错误商品·库存错位方便面", "quantity": 10, "unit_price": 5.0, "amount": 50.0},
+        {"order_no": "ST04-RV-003", "line_no": 1, "sku": "WRONG-1003",
+         "product_name": "误交独有商品A", "quantity": 2, "unit_price": 10.0, "amount": 20.0},
+        {"order_no": "ST04-RV-004", "line_no": 1, "sku": "WRONG-1004",
+         "product_name": "误交独有商品B", "quantity": 1, "unit_price": 20.0, "amount": 20.0},
+    ]
+    return write_branch(path, store_code=store_code, store_name=store_name, orders=orders, items=items)
+
+
+def write_demo_st04_fixed(path: str | Path) -> Path:
+    """ST04 西关便民店【正确版】分库：误交批次撤销时的最早/唯一接替来源。
+
+    含与误交版相同原单号 RV-001/RV-002 的正确内容（合库时这两张因已在误交批名下
+    被跳过，撤销时改由本文件替换内容并把对照转归本批）；RV-005 是正确库新增单。
+    """
+    store_code, store_name = "ST04", "西关便民店"
+    orders = [
+        {
+            "order_no": "ST04-RV-001", "customer_name": "正确客户·马小梅", "contact": "13900040001",
+            "total_amount": 14.5, "status": "已完成", "order_time": "2026-10-08 09:10:00",
+            "remark": "正确导出：已核对收银流水",
+        },
+        {
+            "order_no": "ST04-RV-002", "customer_name": "正确客户·钱多", "contact": "13900040002",
+            "total_amount": 67.6, "status": "已完成", "order_time": "2026-10-08 10:05:00",
+            "remark": "正确导出：已核对收银流水",
+        },
+        {
+            "order_no": "ST04-RV-005", "customer_name": "正确库新增·周五", "contact": "13900040005",
+            "total_amount": 39.9, "status": "已完成", "order_time": "2026-10-08 13:00:00",
+            "remark": "正确版补录订单",
+        },
+    ]
+    items = [
+        {"order_no": "ST04-RV-001", "line_no": 1, "sku": "SKU-1001",
+         "product_name": "农夫山泉 饮用天然水 550ml", "quantity": 2, "unit_price": 2.0, "amount": 4.0},
+        {"order_no": "ST04-RV-001", "line_no": 2, "sku": "SKU-1003",
+         "product_name": "可口可乐 330ml 罐装", "quantity": 3, "unit_price": 3.5, "amount": 10.5},
+        {"order_no": "ST04-RV-002", "line_no": 1, "sku": "SKU-1002",
+         "product_name": "康师傅红烧牛肉面 五连包", "quantity": 4, "unit_price": 12.5, "amount": 50.0},
+        {"order_no": "ST04-RV-002", "line_no": 2, "sku": "SKU-1004",
+         "product_name": "奥利奥夹心饼干 116g", "quantity": 2, "unit_price": 8.8, "amount": 17.6},
+        {"order_no": "ST04-RV-005", "line_no": 1, "sku": "SKU-1005",
+         "product_name": "蓝月亮洗衣液 2kg", "quantity": 1, "unit_price": 39.9, "amount": 39.9},
+    ]
+    return write_branch(path, store_code=store_code, store_name=store_name, orders=orders, items=items)
+
+
 def write_stress_branch(path: str | Path, store_code: str, order_count: int = 20000,
                         items_per_order: int = 2) -> Path:
     """生成大分库用于并发/排队自测（真实工作量，不注入人为延迟）。"""

@@ -176,6 +176,18 @@
         (r.renumbered || 0) + ' 张。<a class="btn btn-primary btn-sm mt-2" href="/batches/' +
         r.batch_id + '">查看单号对照</a></div>';
     }
+    if (kind === "revoke_batch" && r.batch_id) {
+      var head = r.already_revoked
+        ? "↩️ 批次 #" + r.batch_id + " 此前已撤销，本次为幂等返回。"
+        : "✅ 批次 #" + r.batch_id + " 撤销已生效：";
+      return '<div class="alert-box ' + (r.already_revoked ? "alert-warn" : "alert-info") + '">' +
+        head + " 替换订单 <strong>" + (r.replaced_orders || 0) + "</strong> 张（明细 " +
+        (r.replaced_items || 0) + " 行，对照转归接替批次，原中心单号与链接不变）；删除订单 <strong>" +
+        (r.deleted_orders || 0) + "</strong> 张（明细 " + (r.deleted_items || 0) + " 行、对照 " +
+        (r.deleted_mappings || 0) + ' 条）。' +
+        ' <a class="btn btn-primary btn-sm mt-2" href="/batches/' + r.batch_id +
+        '">查看撤销结果与处置明细</a></div>';
+    }
     return '<pre class="mono small">' + escapeHtml(JSON.stringify(r, null, 2)) + "</pre>";
   }
 
@@ -199,7 +211,7 @@
       if (!data.found) return true;
       var b = data.batch;
       if (badgeEl) {
-        badgeEl.textContent = { queued: "排队中", processing: "合库中", succeeded: "已完成", failed: "失败" }[b.status] || b.status;
+        badgeEl.textContent = { queued: "排队中", processing: "合库中", succeeded: "已完成", failed: "失败", revoked: "已撤销" }[b.status] || b.status;
         badgeEl.className = "badge badge-" + b.status;
       }
       if (progressEl) {

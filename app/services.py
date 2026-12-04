@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import sqlite3
 import time
 import uuid
@@ -19,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 from .db import connect, now_ms, now_text  # noqa: F401  (now_ms 供外部复用)
+
+log = logging.getLogger("store_merge.services")
 
 
 class MergeError(Exception):
@@ -57,6 +61,18 @@ class OrderValidationError(MergeError):
 
 class OrderNoConflictError(MergeError):
     kind = "order_no_conflict"
+
+
+class RevokeError(MergeError):
+    """批次撤销业务错误（状态不允许、撤销写入失败等）。"""
+
+    kind = "revoke"
+
+
+class RevokeVerificationError(RevokeError):
+    """留存原件不足以确认接替关系/内容：整次撤销不生效。"""
+
+    kind = "revoke_verification"
 
 
 # ---------------------------------------------------------------- 分库结构识别
@@ -552,6 +568,391 @@ def run_merge(db_path: str | Path, batch_id: int, job_id: int | None = None) -> 
 
 def handle_merge(db_path: str | Path, payload: dict[str, Any], job: sqlite3.Row | None = None) -> dict[str, Any]:
     return run_merge(db_path, int(payload["batch_id"]), job_id=job["id"] if job is not None else None)
+
+
+# ---------------------------------------------------------------- 批次撤销（误交分库回滚）
+#
+# 语义（见任务说明）：
+# - 只能从 status='succeeded' 的批次发起；撤销本身是队列任务（revoke_batch），与合库/开单
+#   共用单 worker FIFO，核查原件期间新的合库/开单照常受理并排队，任务页记录真实等待时长。
+# - 归在被撤批次名下的，是当前 number_mappings.batch_id 指向该批的全部对照（含此前由别的
+#   撤销转归过来的对照）；中心订单行 id 与中心单号始终不变，旧详情链接 /orders/<id> 继续可用。
+# - 对每张原单，在“撤销生效时刻”同门店其他 status='succeeded' 且未撤销的批次留存原件中，
+#   按合库成功先后（finished_at, id）取最早一份包含该原单的分库，用其订单内容与明细整体替换；
+#   单号对照的 batch_id 转归接替批次（central_order_no / order_id / renumbered 保持不变）。
+# - 没有任何接替来源的订单，连同 order_items 与 number_mappings 一并删除。
+# - 任一候选留存分库缺失/损坏/结构异常，以致无法确认最早接替关系或内容时，抛
+#   RevokeVerificationError：不开启写入事务（或事务回滚），整次撤销不生效，原批次仍 succeeded。
+# - 全部决策在单个 BEGIN IMMEDIATE 事务内提交，客服查单在 WAL 下只会看到撤销前或撤销后
+#   的完整状态，绝不会看到“替换了一半”的订单。
+
+
+def get_latest_revocation(db_path: str | Path, batch_id: int) -> sqlite3.Row | None:
+    con = connect(db_path)
+    try:
+        return con.execute(
+            "SELECT * FROM batch_revocations WHERE batch_id=? ORDER BY id DESC LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+    finally:
+        con.close()
+
+
+def find_active_revoke_job(db_path: str | Path, batch_id: int) -> sqlite3.Row | None:
+    """返回该批次仍在 queued/running 的撤销任务（防重复点击/重复入队）。"""
+    con = connect(db_path)
+    try:
+        rows = con.execute(
+            "SELECT job_uuid, payload FROM jobs WHERE kind='revoke_batch' "
+            "AND status IN ('queued','running') ORDER BY id DESC"
+        ).fetchall()
+    finally:
+        con.close()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if int(payload.get("batch_id", -1)) == batch_id:
+            return row
+    return None
+
+
+def _candidate_batches(con: sqlite3.Connection, store_code: str, batch_id: int) -> list[sqlite3.Row]:
+    """撤销生效时刻的接替来源集合：同门店、其他、已成功且未撤销的批次，按合库成功先后排序。"""
+    return con.execute(
+        """SELECT * FROM merge_batches
+           WHERE store_code=? AND id<>? AND status='succeeded'
+           ORDER BY COALESCE(finished_at, '') ASC, id ASC""",
+        (store_code, batch_id),
+    ).fetchall()
+
+
+def _parse_candidate_branches(candidates: list[sqlite3.Row]) -> dict[int, BranchData]:
+    """只读核查全部候选留存原件；任一异常都转换为 RevokeVerificationError（整次不生效）。"""
+    branches: dict[int, BranchData] = {}
+    for cb in candidates:
+        try:
+            branches[cb["id"]] = inspect_branch(cb["file_path"])
+        except OrphanDetailError as exc:
+            raise RevokeVerificationError(
+                f"候选接替批次 #{cb['id']} 的留存分库「{cb['filename']}」自身含孤儿明细，"
+                f"不能作为可靠接替内容：{exc}"
+            ) from exc
+        except MergeError as exc:
+            raise RevokeVerificationError(
+                f"候选接替批次 #{cb['id']} 的留存分库「{cb['filename']}」无法读取或结构异常，"
+                f"无法确认最早接替关系与订单内容，整次撤销不生效。原因：{exc}"
+            ) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise RevokeVerificationError(
+                f"候选接替批次 #{cb['id']} 的留存原件缺失或不可读（路径 {cb['file_path']}）："
+                f"{type(exc).__name__}: {exc}；留存分库不足以确认接替关系或内容，整次撤销不生效。"
+            ) from exc
+    return branches
+
+
+def _revocation_result_from_audit(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        plan = json.loads(row["plan_json"] or "{}")
+    except (ValueError, TypeError):
+        plan = {}
+    return {
+        "batch_id": plan.get("batch_id"),
+        "revocation_id": row["id"],
+        "already_revoked": True,
+        "replaced_orders": row["replaced_orders"],
+        "replaced_items": row["replaced_items"],
+        "deleted_orders": row["deleted_orders"],
+        "deleted_items": row["deleted_items"],
+        "deleted_mappings": row["deleted_mappings"],
+        "transferred_mappings": row["replaced_orders"],
+        "decisions": plan.get("decisions", []),
+        "message": row["message"],
+    }
+
+
+def revoke_batch(db_path: str | Path, batch_id: int, job_id: int | None = None) -> dict[str, Any]:
+    """执行一次批次撤销（由队列 worker 串行调用）。
+
+    核查与计划在写入事务前完成；真正的删改与原批次标记在单个 IMMEDIATE 事务内提交。
+    任何核查/写入失败都回滚并写一条 failed 审计后抛出，批次保持 succeeded
+    （重复撤销由状态守卫幂等返回首次结果）。
+    """
+    db_path = str(db_path)
+    con = connect(db_path, autocommit=True)
+    candidate_meta: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    try:
+        batch = con.execute("SELECT * FROM merge_batches WHERE id=?", (batch_id,)).fetchone()
+        if batch is None:
+            raise RevokeError(f"撤销失败：合库批次不存在 id={batch_id}")
+
+        # 幂等守卫：该批次已撤销 → 直接返回首次撤销结果，不重复执行
+        if batch["status"] == "revoked":
+            audit = con.execute(
+                "SELECT * FROM batch_revocations WHERE batch_id=? AND status='succeeded' "
+                "ORDER BY id DESC LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if audit is not None:
+                result = _revocation_result_from_audit(audit)
+                result["batch_id"] = batch_id
+                return result
+            return {
+                "batch_id": batch_id, "already_revoked": True,
+                "replaced_orders": 0, "replaced_items": 0,
+                "deleted_orders": 0, "deleted_items": 0, "deleted_mappings": 0,
+                "transferred_mappings": 0, "decisions": [], "message": "批次已撤销（无审计明细）",
+            }
+        if batch["status"] != "succeeded":
+            raise RevokeError(
+                f"只有“已完成”的成功批次可以撤销；批次 #{batch_id} 当前状态为 {batch['status']}。"
+            )
+
+        store_code = batch["store_code"]
+        fallback_store_name = batch["store_name"] or ""
+        ts = now_text()
+
+        # 1) 当前归在该批名下的全部对照（一个门店原单只有一条生效对照）
+        owned = con.execute(
+            """SELECT m.id AS mapping_id, m.original_order_no, m.central_order_no,
+                      m.order_id, m.renumbered
+               FROM number_mappings m
+               WHERE m.batch_id=?
+               ORDER BY m.id""",
+            (batch_id,),
+        ).fetchall()
+
+        # 2) 接替候选（生效时刻快照）并逐份只读核查留存原件；任一异常即整次不生效
+        candidates = _candidate_batches(con, store_code, batch_id)
+        branches = _parse_candidate_branches(candidates)
+        orders_by_no: dict[int, dict[str, dict[str, Any]]] = {}
+        items_by_order: dict[int, dict[str, list[dict[str, Any]]]] = {}
+        for cb in candidates:
+            bd = branches[cb["id"]]
+            orders_by_no[cb["id"]] = {o["order_no"]: o for o in bd.orders}
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for it in bd.items:
+                grouped.setdefault(it["order_no"], []).append(it)
+            items_by_order[cb["id"]] = grouped
+        candidate_meta = [
+            {"batch_id": cb["id"], "filename": cb["filename"],
+             "finished_at": cb["finished_at"] or "", "file_path": cb["file_path"]}
+            for cb in candidates
+        ]
+
+        # 3) 逐单决策：取最早包含该原单的候选批次；无则删除
+        plan_applies: list[dict[str, Any]] = []
+        for m in owned:
+            original_no = m["original_order_no"]
+            chosen = None
+            for cb in candidates:  # 候选已按合库成功先后排序
+                src_order = orders_by_no[cb["id"]].get(original_no)
+                if src_order is not None:
+                    chosen = (cb, src_order, items_by_order[cb["id"]].get(original_no, []))
+                    break
+            base = {
+                "original_order_no": original_no,
+                "central_order_no": m["central_order_no"],
+                "order_id": m["order_id"],
+                "mapping_id": m["mapping_id"],
+            }
+            if chosen is None:
+                old_items = con.execute(
+                    "SELECT COUNT(*) c FROM order_items WHERE order_id=?", (m["order_id"],)
+                ).fetchone()["c"]
+                decisions.append({**base, "action": "delete", "deleted_items": int(old_items)})
+                plan_applies.append({"kind": "delete", "row": m, "old_items": int(old_items)})
+            else:
+                cb, src_order, src_items = chosen
+                total = src_order["total_amount"]
+                if not total:
+                    total = round(sum(it["amount"] for it in src_items), 2)
+                decisions.append({
+                    **base,
+                    "action": "replace",
+                    "successor_batch_id": cb["id"],
+                    "successor_filename": cb["filename"],
+                    "replaced_items": len(src_items),
+                    "new_customer": src_order["customer_name"],
+                    "new_total": round(float(total), 2),
+                })
+                plan_applies.append({
+                    "kind": "replace", "row": m, "cb": cb,
+                    "src_order": src_order, "src_items": src_items,
+                    "total": round(float(total), 2),
+                })
+
+        # 4) 单事务生效：替换 / 删除 / 标记原批次 / 写审计，全部原子提交
+        stats = {
+            "replaced_orders": 0, "replaced_items": 0,
+            "deleted_orders": 0, "deleted_items": 0, "deleted_mappings": 0,
+        }
+        touched_successors: set[int] = set()
+        audit_id: int | None = None
+        con.execute("BEGIN IMMEDIATE")
+        # 事务内再做一次权威状态守卫（串行 worker 下不会有并发任务，这里防御重复/竞态）
+        cur_batch = con.execute(
+            "SELECT status FROM merge_batches WHERE id=?", (batch_id,)
+        ).fetchone()
+        if cur_batch is None:
+            raise RevokeError(f"撤销失败：合库批次不存在 id={batch_id}")
+        if cur_batch["status"] == "revoked":
+            con.execute("ROLLBACK")
+            return {"batch_id": batch_id, "already_revoked": True,
+                    "message": "批次已被并发撤销任务标记，本次不重复执行。"}
+        if cur_batch["status"] != "succeeded":
+            raise RevokeError(
+                f"只有“已完成”的成功批次可以撤销；批次 #{batch_id} 当前状态为 {cur_batch['status']}。"
+            )
+        live_ids = {r["id"] for r in _candidate_batches(con, store_code, batch_id)}
+
+        for apply in plan_applies:
+            m = apply["row"]
+            if apply["kind"] == "replace":
+                cb = apply["cb"]
+                if cb["id"] not in live_ids:
+                    raise RevokeVerificationError(
+                        f"接替批次 #{cb['id']} 在撤销生效时已不是“成功且未撤销”状态，"
+                        "接替关系发生变化，整次撤销不生效。"
+                    )
+                src = apply["src_order"]
+                lines = apply["src_items"]
+                con.execute(
+                    """UPDATE orders
+                       SET store_code=?, store_name=?, customer_name=?, contact=?, remark=?,
+                           total_amount=?, item_count=?, status=?, occurred_at=?, batch_id=?
+                       WHERE id=?""",
+                    (
+                        store_code,
+                        src["store_name"] or fallback_store_name,
+                        src["customer_name"], src["contact"], src["remark"],
+                        apply["total"], len(lines),
+                        src["status"] or "已迁入", src["occurred_at"],
+                        cb["id"], m["order_id"],
+                    ),
+                )
+                con.execute("DELETE FROM order_items WHERE order_id=?", (m["order_id"],))
+                for idx, it in enumerate(lines, start=1):
+                    con.execute(
+                        """INSERT INTO order_items(
+                               order_id, line_no, sku, product_name, quantity, unit_price, amount, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            m["order_id"], it["line_no"] or idx, it["sku"], it["product_name"],
+                            float(it["quantity"]), float(it["unit_price"]),
+                            round(float(it["amount"]), 2), ts,
+                        ),
+                    )
+                # 单号对照转归接替批次；中心单号/order_id/renumbered 保持不变，旧链接继续可用
+                con.execute(
+                    "UPDATE number_mappings SET batch_id=?, store_name=? WHERE id=?",
+                    (cb["id"], src["store_name"] or fallback_store_name, m["mapping_id"]),
+                )
+                touched_successors.add(cb["id"])
+                stats["replaced_orders"] += 1
+                stats["replaced_items"] += len(lines)
+            else:
+                con.execute("DELETE FROM order_items WHERE order_id=?", (m["order_id"],))
+                con.execute("DELETE FROM number_mappings WHERE id=?", (m["mapping_id"],))
+                con.execute("DELETE FROM orders WHERE id=?", (m["order_id"],))
+                stats["deleted_orders"] += 1
+                stats["deleted_items"] += int(apply["old_items"])
+                stats["deleted_mappings"] += 1
+
+        message = (
+            f"撤销生效：{stats['replaced_orders']} 张订单由其他成功批次的最早合库副本替换内容与明细"
+            f"（替换明细 {stats['replaced_items']} 行，单号对照已转归接替批次，原中心单号与详情链接不变）；"
+            f"{stats['deleted_orders']} 张无接替来源的订单连同 {stats['deleted_items']} 条明细、"
+            f"{stats['deleted_mappings']} 条对照一并删除。"
+        )
+        plan_payload = {"batch_id": batch_id, "candidates": candidate_meta, "decisions": decisions}
+        con.execute(
+            """UPDATE merge_batches
+               SET status='revoked', revoked_at=?, revoke_job_id=?, revoke_summary=?, message=?
+               WHERE id=?""",
+            (ts, job_id, json.dumps(plan_payload, ensure_ascii=False), message, batch_id),
+        )
+        cur = con.execute(
+            """INSERT INTO batch_revocations(
+                   batch_id, job_id, status, replaced_orders, replaced_items,
+                   deleted_orders, deleted_items, deleted_mappings,
+                   plan_json, message, created_at, finished_at)
+               VALUES (?, ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                batch_id, job_id,
+                stats["replaced_orders"], stats["replaced_items"],
+                stats["deleted_orders"], stats["deleted_items"], stats["deleted_mappings"],
+                json.dumps(plan_payload, ensure_ascii=False), message, ts, ts,
+            ),
+        )
+        audit_id = int(cur.lastrowid)
+        # 接替批次当前名下对照数同步为实时值（含本次转归），保持批次页统计一致
+        for succ_id in touched_successors:
+            con.execute(
+                "UPDATE merge_batches SET mappings_count="
+                "(SELECT COUNT(*) FROM number_mappings WHERE batch_id=?) WHERE id=?",
+                (succ_id, succ_id),
+            )
+        con.execute("COMMIT")
+
+        return {
+            "batch_id": batch_id,
+            "already_revoked": False,
+            "revocation_id": audit_id,
+            **stats,
+            "transferred_mappings": stats["replaced_orders"],
+            "decisions": decisions,
+            "message": message,
+        }
+    except Exception as exc:
+        # 失败留痕：先结束可能活动的写入事务（回滚），再在同一 autocommit 连接上写 failed 审计
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        try:
+            _insert_revocation_audit(
+                con, batch_id=batch_id, job_id=job_id, status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+                plan={"batch_id": batch_id, "candidates": candidate_meta, "decisions": decisions},
+            )
+        except Exception:
+            log.exception("写入撤销失败审计时出错 batch=#%s", batch_id)
+        log.exception("revoke batch #%s failed", batch_id)
+        raise
+    finally:
+        con.close()
+
+
+def _insert_revocation_audit(
+    con: sqlite3.Connection, *, batch_id: int, job_id: int | None, status: str,
+    error: str = "", plan: dict[str, Any] | None = None, ts: str | None = None,
+    counts: dict[str, int] | None = None,
+) -> int:
+    """在给定连接上写一条撤销审计（失败留痕用；调用方负责事务边界）。"""
+    ts = ts or now_text()
+    counts = counts or {}
+    cur = con.execute(
+        """INSERT INTO batch_revocations(
+               batch_id, job_id, status, replaced_orders, replaced_items,
+               deleted_orders, deleted_items, deleted_mappings,
+               plan_json, message, error, created_at, finished_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)""",
+        (
+            batch_id, job_id, status,
+            counts.get("replaced_orders", 0), counts.get("replaced_items", 0),
+            counts.get("deleted_orders", 0), counts.get("deleted_items", 0),
+            counts.get("deleted_mappings", 0),
+            json.dumps(plan or {}, ensure_ascii=False), error[:2000], ts, ts,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def handle_revoke_batch(db_path: str | Path, payload: dict[str, Any], job: sqlite3.Row | None = None) -> dict[str, Any]:
+    return revoke_batch(db_path, int(payload["batch_id"]), job_id=job["id"] if job is not None else None)
 
 
 # ---------------------------------------------------------------- 中心开单

@@ -11,8 +11,8 @@
   <div class="stat-card"><div class="label">中心订单总数</div><div class="value">{{ stats.orders }}</div></div>
   <div class="stat-card"><div class="label">已迁入门店单</div><div class="value">{{ stats.merged }}</div></div>
   <div class="stat-card"><div class="label">单号对照条数</div><div class="value">{{ stats.mappings }}</div></div>
-  <div class="stat-card"><div class="label">合库成功 / 失败批次</div>
-    <div class="value">{{ stats.batches_ok }} <span class="muted" style="font-size:15px">/ {{ stats.batches_failed }}</span></div></div>
+  <div class="stat-card"><div class="label">成功 / 失败 / 已撤销批次</div>
+    <div class="value">{{ stats.batches_ok }} <span class="muted" style="font-size:15px">/ {{ stats.batches_failed }} / {{ stats.batches_revoked }}</span></div></div>
 </div>
 
 <div class="grid grid-2">
@@ -49,7 +49,9 @@
       <strong>演示样例（仓库 <code class="schema">samples/</code> 目录，Docker 启动后可直接上传）：</strong><br>
       · <code class="mono">branch_store_01.db</code>（ST01 城南店，含与中心演示单重号的 SO-1001）<br>
       · <code class="mono">branch_store_02.db</code>（ST02 城北店，含重号 SO-1002）<br>
-      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚）
+      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚）<br>
+      · 撤销演示：先传 <code class="mono">branch_st04_wrong.db</code>（ST04 误交批），再传
+      <code class="mono">branch_st04_fixed.db</code>（ST04 正确批），然后在误交批次页发起撤销
     </div>
   </section>
 
@@ -68,7 +70,7 @@
             <td>{{ b.store_code }}<div class="small muted">{{ b.store_name }}</div></td>
             <td class="mono small" title="{{ b.filename }}">{{ b.filename[:22] }}</td>
             <td><span class="badge badge-{{ b.status }}">
-              {{ {'queued':'排队中','processing':'合库中','succeeded':'成功','failed':'失败'}[b.status] }}</span></td>
+              {{ {'queued':'排队中','processing':'合库中','succeeded':'成功','failed':'失败','revoked':'已撤销'}[b.status] }}</span></td>
             <td class="num">{{ b.inserted_orders or b.total_orders }} / {{ b.renumbered }}</td>
             <td class="small muted">{{ b.created_at[5:16] }}</td>
           </tr>

@@ -5,9 +5,10 @@
   <div>
     <h1>合库批次 #{{ batch.id }}
       <span id="batch-status-badge" class="badge badge-{{ batch.status }}">
-        {{ {'queued':'排队中','processing':'合库中','succeeded':'已完成','failed':'失败'}[batch.status] }}
+        {{ {'queued':'排队中','processing':'合库中','succeeded':'已完成','failed':'失败','revoked':'已撤销'}[batch.status] }}
       </span>
       {% if reused %}<span class="badge badge-central">首次记录·重复上传</span>{% endif %}
+      {% if batch.status == 'revoked' %}<span class="badge badge-revoked">误交回滚</span>{% endif %}
     </h1>
     <p>门店 <strong>{{ batch.store_code }}</strong>{% if batch.store_name %}（{{ batch.store_name }}）{% endif %}
        · 文件 <span class="mono">{{ batch.filename }}</span>
@@ -22,6 +23,21 @@
 {% if reused %}
 <div class="alert-box alert-info">
   检测到同一门店重传<strong>同一文件</strong>，本页即首次合库批次的单号对照结果；系统未重复迁入任何订单。
+  {% if batch.status == 'revoked' %}该批次此前已被撤销，下方展示撤销结果。{% endif %}
+</div>
+{% endif %}
+
+{% if batch.status == 'revoked' and revocation and revocation.status == 'succeeded' %}
+<div class="alert-box alert-warn">
+  ↩️ 本批次已于 <strong>{{ batch.revoked_at }}</strong> 撤销生效：{{ revocation.message }}
+  <br>原中心单号与订单详情链接保持可用；被替换订单的单号对照已转归接替批次。
+</div>
+{% endif %}
+
+{% if batch.status == 'succeeded' and revocation and revocation.status == 'failed' %}
+<div class="alert-box alert-error">
+  最近一次撤销未生效（批次仍为成功，订单/明细/对照均未改动）：{{ revocation.error }}
+  <br>请按提示核查留存分库（缺失/损坏/结构异常）后重新发起撤销。
 </div>
 {% endif %}
 
@@ -52,12 +68,80 @@
 </section>
 {% endif %}
 
+{% if batch.status == 'revoked' %}
+<section class="stat-cards">
+  <div class="stat-card"><div class="label">替换订单（转归接替批次）</div><div class="value" style="color:var(--green)">{{ revocation.replaced_orders if revocation else 0 }}</div></div>
+  <div class="stat-card"><div class="label">替换明细行</div><div class="value">{{ revocation.replaced_items if revocation else 0 }}</div></div>
+  <div class="stat-card"><div class="label">删除订单（无接替来源）</div><div class="value" style="color:var(--red)">{{ revocation.deleted_orders if revocation else 0 }}</div></div>
+  <div class="stat-card"><div class="label">删除明细 / 对照</div>
+    <div class="value">{{ revocation.deleted_items if revocation else 0 }} <span class="muted" style="font-size:15px">/ {{ revocation.deleted_mappings if revocation else 0 }}</span></div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-title">
+    <h2>撤销处置明细（逐单决策）</h2>
+    <span class="small muted">决策依据：撤销生效时同店已成功且未撤销批次的留存原件，取最早合库成功的一份</span>
+  </div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr><th>门店原单号</th><th>原中心单号 / 详情链接</th><th>处置</th><th>接替批次 / 原件</th><th class="num">明细</th><th>客服查单</th></tr>
+      </thead>
+      <tbody>
+      {% for d in revocation_plan.get('decisions', []) %}
+        <tr>
+          <td class="mono">{{ d.original_order_no }}</td>
+          <td class="mono">
+            {% if d.action == 'replace' %}
+              <a href="{{ url_for('main.order_detail', order_id=d.order_id) }}"><strong>{{ d.central_order_no }}</strong></a>
+              <div class="small muted">订单 ID {{ d.order_id }} 保持不变</div>
+            {% else %}
+              <span class="muted">{{ d.central_order_no }}</span>
+              <div class="small" style="color:var(--red)">订单与链接已删除</div>
+            {% endif %}
+          </td>
+          <td>
+            {% if d.action == 'replace' %}<span class="badge badge-succeeded">内容已替换</span>
+            {% else %}<span class="badge badge-failed">整单删除</span>{% endif %}
+          </td>
+          <td>
+            {% if d.action == 'replace' %}
+              <a href="{{ url_for('main.batch_detail', batch_id=d.successor_batch_id) }}">批次 #{{ d.successor_batch_id }}</a>
+              <div class="small muted mono" title="{{ d.successor_filename }}">{{ d.successor_filename[:26] }}</div>
+            {% else %}<span class="muted">其他有效批次均不含此原单</span>{% endif %}
+          </td>
+          <td class="num">
+            {% if d.action == 'replace' %}{{ d.replaced_items }} 行（已换为接替副本）
+            {% else %}{{ d.deleted_items }} 行（已删除）{% endif %}
+          </td>
+          <td>
+            {% if d.action == 'replace' %}
+              <a class="btn btn-secondary btn-sm" href="{{ url_for('main.lookup_page', store_code=batch.store_code, original_no=d.original_order_no) }}">查单（新内容）</a>
+            {% else %}
+              <a class="btn btn-secondary btn-sm" href="{{ url_for('main.lookup_page', store_code=batch.store_code, original_no=d.original_order_no) }}">确认查无</a>
+            {% endif %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6"><div class="empty">该批次名下没有需要处置的单号对照（可能全部为跳过的重复原单）。</div></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="mt-3 flex-between">
+    <a class="btn btn-secondary" href="{{ url_for('main.index') }}">← 返回上传页</a>
+    <a class="btn btn-primary" href="{{ url_for('main.lookup_page', store_code=batch.store_code) }}">按门店查单核对</a>
+  </div>
+</section>
+{% endif %}
+
 {% if batch.status == 'succeeded' %}
 <div class="stat-cards">
   <div class="stat-card"><div class="label">分库订单</div><div class="value">{{ batch.total_orders }}</div></div>
   <div class="stat-card"><div class="label">迁入明细</div><div class="value">{{ batch.inserted_items }}</div></div>
   <div class="stat-card"><div class="label">重号换号</div><div class="value" style="color:var(--amber)">{{ batch.renumbered }}</div></div>
-  <div class="stat-card"><div class="label">单号对照</div><div class="value">{{ batch.mappings_count }}</div></div>
+  <div class="stat-card"><div class="label">当前名下对照</div><div class="value">{{ total_map }}</div></div>
 </div>
 
 <section class="card">
@@ -100,6 +184,30 @@
     {% if page < total_pages %}<a href="?q={{ q }}&page={{ page + 1 }}">下一页</a>{% endif %}
   </div>
   {% endif %}
+</section>
+
+<section class="card danger-zone">
+  <h2 style="color:var(--red)">↩️ 撤销此批次（门店误交分库回滚）</h2>
+  <p class="small" style="line-height:1.9">
+    适用于<strong>门店误交一份分库</strong>、需要把该批从中心库撤回的场景。撤销作为<strong>队列任务</strong>执行，
+    会先逐份核查同店其他成功批次留存的分库原件：
+  </p>
+  <ul class="small" style="margin:0 0 12px; padding-left:20px; line-height:1.9">
+    <li>归在本批名下的订单，若同店<strong>其他未撤销的成功批次</strong>也含同一原单，取<strong>最早合库成功</strong>的一份
+      替换订单内容与明细；<strong>原中心单号与详情链接不变</strong>，单号对照转归接替批次；</li>
+    <li>没有接替来源的订单，连同明细与单号对照<strong>一并删除</strong>；</li>
+    <li>若留存分库缺失、损坏或无法确认接替关系/内容，<strong>整次撤销不生效</strong>，本批仍为成功；</li>
+    <li>核查与撤销期间，开单、合库照常受理并在同一队列排队，任务页显示<strong>实际等待时长</strong>；</li>
+    <li>撤销成功后本批标记为「已撤销」；重复撤销或同店同文件重传，均回到本页查看已撤销状态。</li>
+  </ul>
+  <form method="post" action="{{ url_for('main.batch_revoke', batch_id=batch.id) }}"
+        onsubmit="return confirm('确认撤销批次 #{{ batch.id }}（门店 {{ batch.store_code }}）？\n将按上述规则替换/删除该批名下订单，操作在单个事务内生效。');">
+    <label class="revoke-confirm"><input type="checkbox" required> 我已核对：批次 #{{ batch.id }} 的文件「{{ batch.filename }}」确为门店误交，同意按规则发起撤销</label>
+    <div class="mt-2">
+      <button type="submit" class="btn btn-danger">发起撤销并加入任务队列</button>
+      <a class="btn btn-secondary" href="{{ url_for('main.lookup_page', store_code=batch.store_code) }}">先去查单核对</a>
+    </div>
+  </form>
 </section>
 {% endif %}
 

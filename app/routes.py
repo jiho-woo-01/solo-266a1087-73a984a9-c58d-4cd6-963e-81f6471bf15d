@@ -24,6 +24,7 @@ from .db import connect, query_all
 from .queue import get_job
 from .services import (
     create_batch,
+    find_active_revoke_job,
     find_batch_by_file,
     get_order_detail,
     lookup_mapping,
@@ -64,6 +65,7 @@ def index():
             "mappings": con.execute("SELECT COUNT(*) c FROM number_mappings").fetchone()["c"],
             "batches_ok": con.execute("SELECT COUNT(*) c FROM merge_batches WHERE status='succeeded'").fetchone()["c"],
             "batches_failed": con.execute("SELECT COUNT(*) c FROM merge_batches WHERE status='failed'").fetchone()["c"],
+            "batches_revoked": con.execute("SELECT COUNT(*) c FROM merge_batches WHERE status='revoked'").fetchone()["c"],
         }
     finally:
         con.close()
@@ -100,10 +102,19 @@ def merge_upload():
         flash(f"上传文件读取失败：{exc}", "error")
         return redirect(url_for("main.index"))
 
-    # 同一门店重传同一文件：直接返回首次批次与首次单号对照
+    # 同一门店重传同一文件：直接返回首次批次与首次单号对照（批次可能已被撤销）
     existing = find_batch_by_file(settings.db_path, store_code, digest)
     if existing is not None:
         dest.unlink(missing_ok=True)  # 本次重复上传的临时副本无需保留
+        if existing["status"] == "revoked":
+            flash(
+                f"门店「{store_code}」的同一文件（SHA-256 一致）对应首次批次 #{existing['id']} "
+                "已撤销；页面展示撤销结果与撤销后仍有效的单号对照，不会重新迁入。",
+                "info",
+            )
+            return redirect(
+                url_for("main.batch_detail", batch_id=existing["id"], reused=1, revoked=1)
+            )
         flash(
             f"门店「{store_code}」的同一文件（SHA-256 一致）已合库，"
             f"返回首次批次 #{existing['id']} 的单号对照，不会重复迁入。",
@@ -127,6 +138,15 @@ def merge_upload():
         race = find_batch_by_file(settings.db_path, store_code, digest)
         if race is not None:
             dest.unlink(missing_ok=True)
+            if race["status"] == "revoked":
+                flash(
+                    f"门店「{store_code}」的同一文件对应首次批次 #{race['id']} 已撤销，"
+                    "返回该批次的撤销结果页，不会重新迁入。",
+                    "info",
+                )
+                return redirect(
+                    url_for("main.batch_detail", batch_id=race["id"], reused=1, revoked=1)
+                )
             flash(
                 f"门店「{store_code}」的同一文件正在/已经合库，返回首次批次 #{race['id']} 的单号对照。",
                 "info",
@@ -185,12 +205,19 @@ def batch_detail(batch_id: int):
                 LIMIT ? OFFSET ?""",
             (*params, PAGE_SIZE_BATCH_MAPPINGS, (page - 1) * PAGE_SIZE_BATCH_MAPPINGS),
         ).fetchall()
+        latest_revocation = con.execute(
+            "SELECT * FROM batch_revocations WHERE batch_id=? ORDER BY id DESC LIMIT 1",
+            (batch_id,),
+        ).fetchone()
     finally:
         con.close()
+    revocation_plan = _safe_json(latest_revocation["plan_json"]) if latest_revocation is not None else {}
     return render_template(
         "batch.html",
         batch=batch, mappings=rows, page=page, total_pages=total_pages,
         total_map=total_map, q=q, reused=request.args.get("reused") == "1",
+        revoked_q=request.args.get("revoked") == "1",
+        revocation=latest_revocation, revocation_plan=revocation_plan,
     )
 
 
@@ -204,6 +231,45 @@ def batch_status(batch_id: int):
         return jsonify({"found": True, "batch": dict(batch)})
     finally:
         con.close()
+
+
+@bp.route("/batches/<int:batch_id>/revoke", methods=["POST"])
+def batch_revoke(batch_id: int):
+    """从成功批次页发起撤销：入队 revoke_batch 任务并跳到任务页（显示实际等待时长）。
+
+    已撤销批次重复提交：不新建任务，直接回到批次页展示已撤销状态（幂等）。
+    """
+    con = connect(settings.db_path)
+    try:
+        batch = con.execute("SELECT * FROM merge_batches WHERE id=?", (batch_id,)).fetchone()
+    finally:
+        con.close()
+    if batch is None:
+        abort(404)
+
+    if batch["status"] == "revoked":
+        flash(
+            f"批次 #{batch_id} 已撤销（生效时间 {batch['revoked_at'] or '—'}）；"
+            "重复撤销不会重复执行，以下为撤销结果与当前有效对照。",
+            "info",
+        )
+        return redirect(url_for("main.batch_detail", batch_id=batch_id, revoked=1))
+
+    if batch["status"] != "succeeded":
+        status_label = {"queued": "排队中", "processing": "合库中", "failed": "失败"}.get(
+            batch["status"], batch["status"]
+        )
+        flash(f"只有“已完成”的成功批次可以撤销；批次 #{batch_id} 当前为「{status_label}」。", "error")
+        return redirect(url_for("main.batch_detail", batch_id=batch_id))
+
+    active = find_active_revoke_job(settings.db_path, batch_id)
+    if active is not None:
+        flash("该批次的撤销任务已在队列中，请在任务页查看实际等待时长与执行结果。", "info")
+        return redirect(url_for("main.job_detail", job_uuid=active["job_uuid"]))
+
+    job = current_app.queue.enqueue("revoke_batch", {"batch_id": batch_id})  # type: ignore[attr-defined]
+    current_app.logger.info("revoke batch #%s enqueued as job %s", batch_id, job["job_uuid"])
+    return redirect(url_for("main.job_detail", job_uuid=job["job_uuid"]))
 
 
 # ---------------------------------------------------------------- 客服查单
@@ -322,7 +388,9 @@ def job_detail(job_uuid: str):
     job = get_job(settings.db_path, job_uuid)
     if job is None:
         abort(404)
-    return render_template("job.html", job=job, result=_safe_json(job["result"]))
+    return render_template(
+        "job.html", job=job, result=_safe_json(job["result"]), payload=_safe_json(job["payload"])
+    )
 
 
 @bp.route("/jobs/<job_uuid>/status")

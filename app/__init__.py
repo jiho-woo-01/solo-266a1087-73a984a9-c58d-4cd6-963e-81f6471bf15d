@@ -10,7 +10,7 @@ from .config import settings
 from .db import init_db
 from .queue import JobQueue
 from .seed import seed_demo_central
-from .services import handle_create_order, handle_merge
+from .services import handle_create_order, handle_merge, handle_revoke_batch
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,6 +35,10 @@ def create_app() -> Flask:
         lambda payload, job: handle_create_order(settings.db_path, payload, job, prefix=settings.order_prefix),
     )
     queue.register("merge", lambda payload, job: handle_merge(settings.db_path, payload, job))
+    queue.register(
+        "revoke_batch",
+        lambda payload, job: handle_revoke_batch(settings.db_path, payload, job),
+    )
     app.queue = queue  # type: ignore[attr-defined]
 
     if settings.seed_demo:

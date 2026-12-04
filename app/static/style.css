@@ -101,8 +101,15 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #bfd3ff; border-c
 .btn-secondary { background: #fff; color: var(--ink); border-color: #d1d5db; }
 .btn-secondary:hover { background: var(--gray-soft); text-decoration: none; }
 .btn-danger-ghost { background: transparent; color: var(--red); border-color: #f0c0c0; }
+.btn-danger { background: var(--red); color: #fff; }
+.btn-danger:hover { background: #991b1b; text-decoration: none; }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; border-radius: 6px; }
 .btn[disabled] { opacity: .55; cursor: not-allowed; }
+
+/* 撤销危险操作区 */
+.danger-zone { border: 1px solid #f3c2c2; background: #fffafa; }
+.revoke-confirm { display: flex; align-items: flex-start; gap: 8px; font-weight: 600; font-size: 13.5px; color: var(--red); cursor: pointer; }
+.revoke-confirm input[type=checkbox] { width: auto; margin-top: 3px; }
 
 table.data { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table.data th, table.data td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -116,6 +123,7 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; }
 .badge-processing { background: var(--amber-soft); color: var(--amber); }
 .badge-succeeded { background: var(--green-soft); color: var(--green); }
 .badge-failed { background: var(--red-soft); color: var(--red); }
+.badge-revoked { background: #e5e7eb; color: #374151; border: 1px solid #d1d5db; }
 .badge-central { background: var(--primary-soft); color: var(--primary-dark); }
 .badge-merged { background: #f0ecfc; color: #6d28d9; }
 .badge-renum { background: var(--amber-soft); color: var(--amber); }

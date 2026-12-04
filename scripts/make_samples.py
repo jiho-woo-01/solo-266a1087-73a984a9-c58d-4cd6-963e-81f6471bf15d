@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.samplegen import (
     write_demo_orphan_bad,
+    write_demo_st04_fixed,
+    write_demo_st04_wrong,
     write_demo_store_01,
     write_demo_store_02,
     write_stress_branch,
@@ -35,6 +37,8 @@ def main() -> int:
         ("branch_store_01.db", write_demo_store_01),
         ("branch_store_02.db", write_demo_store_02),
         ("branch_bad_orphan.db", write_demo_orphan_bad),
+        ("branch_st04_wrong.db", write_demo_st04_wrong),
+        ("branch_st04_fixed.db", write_demo_st04_fixed),
     ]
     for name, fn in targets:
         path = out / name

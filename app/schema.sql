@@ -16,8 +16,8 @@ CREATE TABLE IF NOT EXISTS merge_batches (
     file_path       TEXT NOT NULL,
     file_sha256     TEXT NOT NULL,
     file_size       INTEGER NOT NULL DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'queued',  -- queued|processing|succeeded|failed
-    error_kind      TEXT NOT NULL DEFAULT '',         -- schema|orphan_detail|data|locked|...
+    status          TEXT NOT NULL DEFAULT 'queued',  -- queued|processing|succeeded|failed|revoked
+    error_kind      TEXT NOT NULL DEFAULT '',         -- schema|orphan_detail|data|locked|revoke_verification|...
     message         TEXT NOT NULL DEFAULT '',
     total_orders    INTEGER NOT NULL DEFAULT 0,
     total_items     INTEGER NOT NULL DEFAULT 0,
@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS merge_batches (
     created_at      TEXT NOT NULL,
     started_at      TEXT,
     finished_at     TEXT,
+    -- 撤销（误交分库回滚）留痕：撤销任务生效后原批次标记 revoked
+    revoked_at      TEXT,
+    revoke_job_id   INTEGER,
+    revoke_summary  TEXT NOT NULL DEFAULT '',         -- 撤销结果 JSON（替换/删除计数与决策明细）
     -- 同一门店 + 同一文件内容只允许一个批次：重传命中首次记录
     UNIQUE (store_code, file_sha256)
 );
@@ -84,11 +88,33 @@ CREATE INDEX IF NOT EXISTS idx_orders_store_orig ON orders(store_code, original_
 CREATE INDEX IF NOT EXISTS idx_map_lookup ON number_mappings(store_code, original_order_no);
 CREATE INDEX IF NOT EXISTS idx_map_central ON number_mappings(central_order_no);
 CREATE INDEX IF NOT EXISTS idx_batches_store ON merge_batches(store_code, created_at);
+CREATE INDEX IF NOT EXISTS idx_batches_status ON merge_batches(status);
+
+-- 批次撤销审计：每次撤销任务（含失败的核查）留一行；成功行的 plan_json 记录逐单决策，
+-- 供已撤销批次页展示“哪些单被接替替换、哪些单连同对照删除”。
+CREATE TABLE IF NOT EXISTS batch_revocations (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id          INTEGER NOT NULL REFERENCES merge_batches(id),
+    job_id            INTEGER,
+    status            TEXT NOT NULL DEFAULT 'running', -- running|succeeded|failed
+    replaced_orders  INTEGER NOT NULL DEFAULT 0,      -- 被其他成功批次原件替换内容的订单数
+    replaced_items   INTEGER NOT NULL DEFAULT 0,       -- 替换掉的明细行数（新明细行数同口径计数）
+    deleted_orders    INTEGER NOT NULL DEFAULT 0,        -- 无接替来源、整单删除的订单数
+    deleted_items    INTEGER NOT NULL DEFAULT 0,        -- 随删除订单清理的明细行数
+    deleted_mappings INTEGER NOT NULL DEFAULT 0,         -- 删除的单号对照条数
+    plan_json         TEXT NOT NULL DEFAULT '{}',      -- 逐单决策 + 候选接替批次快照
+    message           TEXT NOT NULL DEFAULT '',
+    error             TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    finished_at       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_revoc_batch ON batch_revocations(batch_id, id);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     job_uuid        TEXT NOT NULL UNIQUE,
-    kind            TEXT NOT NULL,               -- create_order|merge
+    kind            TEXT NOT NULL,               -- create_order|merge|revoke_batch
     status          TEXT NOT NULL DEFAULT 'queued', -- queued|running|succeeded|failed
     payload         TEXT NOT NULL DEFAULT '{}',
     result          TEXT NOT NULL DEFAULT '{}',
